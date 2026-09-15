@@ -1,0 +1,10 @@
+{
+  "name": "throughline-console",
+  "description": "Shows the Throughline pending-work queue in a pane beside the transcript: open action items and overdue audits, read from the Throughline MCP server.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Eduardo Cruz",
+    "url": "https://eduardocruz.com"
+  },
+  "keywords": ["throughline", "pane", "action-items"]
+}
