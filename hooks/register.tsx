@@ -23,8 +23,26 @@ type ActionItem = {
   priority?: string
   owner?: string
   status?: string
+  stage?: string
   is_blocked?: boolean
+  started_by?: string
 }
+
+/**
+ * The four lanes, in the order the board shows them. `stage` is derived
+ * server-side precisely so the board, the PDF and every reader group a goal
+ * the same way instead of each re-deriving the precedence — so this reads it
+ * rather than inferring lanes from status and timestamps.
+ *
+ * Blocked is deliberately not a lane there, and is not one here: a blocked
+ * goal keeps its lane and wears a badge, so it cannot fall out of Doing.
+ */
+const LANES = [
+  { stage: 'doing', label: 'DOING', gloss: 'being worked on right now', color: 'green' },
+  { stage: 'todo', label: 'TO DO', gloss: 'taken on, waiting its turn', color: 'cyan' },
+  { stage: 'backlog', label: 'BACKLOG', gloss: 'not chosen yet', color: undefined },
+  { stage: 'done', label: 'DONE', gloss: 'closed', color: undefined },
+] as const
 
 /**
  * The pane has two states, and they are the reason it reads one conversation
@@ -138,7 +156,10 @@ export const register: Register = (on) => {
           await $.store.set(SELECTED_KEY, slug)
         }
 
-        headline = `Throughline · ${slug ?? '—'} · #${id} · ${items.length} items`
+        const lane = (name: string) => items.filter((i) => (i.stage ?? 'backlog') === name).length
+        headline =
+          `Throughline · ${slug ?? '—'} · #${id} · ` +
+          `${lane('doing')} doing · ${lane('todo')} to do · ${lane('backlog')} backlog · ${lane('done')} done`
       } else {
         const answer = await call('list-conversations', { limit: CONVERSATION_LIMIT })
         const conversations = (answer.conversations ?? []) as Conversation[]
@@ -203,8 +224,7 @@ export const register: Register = (on) => {
     const focus = (await $.store.get(focusKey(selected ?? ''))) as Focus | undefined
 
     if (focus) {
-      const open = focus.items.filter((i) => i.status === 'pending')
-      const rest = focus.items.length - open.length
+      const items = focus.items
 
       return (
         <Box flexDirection="column" padding={1} gap={1}>
@@ -212,29 +232,37 @@ export const register: Register = (on) => {
             <Text bold>#{String(focus.conversation.id ?? '?')}</Text>
             <Text dimColor>{clock(focus.at)}</Text>
           </Box>
-          <Text wrap="wrap">{focus.conversation.subject ?? '(no subject)'}</Text>
+          <Text wrap="truncate-end">{focus.conversation.subject ?? '(no subject)'}</Text>
 
-          <Box flexDirection="column">
-            <Text bold>OPEN ({open.length})</Text>
-            {open.length === 0 && <Text dimColor>nothing open here</Text>}
-            {open.map((item) => (
-              <Box key={item.ref ?? item.text?.slice(0, 12)} flexDirection="column" marginTop={1}>
+          {LANES.map((lane) => {
+            const inLane = items.filter((i) => (i.stage ?? 'backlog') === lane.stage)
+
+            return (
+              <Box key={lane.stage} flexDirection="column">
                 <Box gap={1}>
-                  <Text color="cyan">{item.ref ?? '—'}</Text>
-                  <Text
-                    dimColor={item.priority !== 'high'}
-                    color={item.priority === 'high' ? 'yellow' : undefined}
-                  >
-                    {item.priority ?? '—'}
+                  <Text bold color={inLane.length > 0 ? lane.color : undefined} dimColor={inLane.length === 0}>
+                    {lane.label}
                   </Text>
-                  {item.is_blocked && <Text color="red">blocked</Text>}
+                  <Text dimColor>{inLane.length}</Text>
+                  <Text dimColor wrap="truncate-end">· {lane.gloss}</Text>
                 </Box>
-                <Text wrap="wrap">{(item.text ?? '').split('. ')[0]}</Text>
+                {inLane.length > 0 && (
+                  <Box flexWrap="wrap" gap={1}>
+                    {inLane.map((i) => (
+                      <Text
+                        key={i.ref ?? i.text?.slice(0, 12)}
+                        color={i.is_blocked ? 'red' : lane.color}
+                        dimColor={!i.is_blocked && lane.color === undefined}
+                      >
+                        {i.ref ?? '—'}{i.is_blocked ? '!' : ''}
+                      </Text>
+                    ))}
+                  </Box>
+                )}
               </Box>
-            ))}
-          </Box>
+            )
+          })}
 
-          {rest > 0 && <Text dimColor>{rest} already settled</Text>}
           <Text dimColor>/throughline to go back</Text>
         </Box>
       )
