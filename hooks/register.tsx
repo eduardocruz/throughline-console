@@ -2,93 +2,51 @@ import type { Register } from 'claude-code'
 
 const PANE_ID = 'throughline'
 const SERVER = 'throughline'
-const TOOL = 'get-pending-work'
+
+/** How many conversations the list shows. The server caps this at 100. */
+const CONVERSATION_LIMIT = 20
+
+type Conversation = {
+  id?: number
+  subject?: string
+  source?: string
+  type?: string
+  last_message_at?: string
+  message_count?: number
+  triage_status?: string
+  open_action_items_count?: number
+}
 
 type ActionItem = {
   ref?: string
   text?: string
   priority?: string
   owner?: string
-  stage?: string
+  status?: string
   is_blocked?: boolean
 }
 
-type Audit = {
-  label?: string
-  kind?: string
-  status?: string
-  cadence?: string
-  never_run?: boolean
-  last_run_at?: string | null
-}
-
-type PendingWork = {
-  project?: { slug?: string }
-  untriaged_count?: number
-  untriaged_conversations?: { conversation_id?: number; source?: string; subject?: string }[]
-  open_action_items_count?: number
-  open_action_items?: ActionItem[]
-  overdue_audits_count?: number
-  overdue_audits?: Audit[]
-}
-
 /**
- * Everything the pane draws lives in `$.store` rather than in module
- * variables: a hot reload drops the environment, and a pane that redraws
- * after one would otherwise render an empty queue over a transcript line
- * saying otherwise.
+ * The pane has two states, and they are the reason it reads one conversation
+ * at a time. A project-wide action-item list is not a view: ush answers with
+ * 528 KB of pending items, past what any consumer can take. A conversation is
+ * the unit the work actually arrives in, so the list picks one and the focus
+ * reads only that one's items.
  *
- * The queue is keyed by project slug, because the store is shared across
- * every session on this machine. With a single key, switching to `ush` in
- * one directory would redraw the USH queue into an unrelated session's
- * pane, under its own header. Keyed, a fetch can only ever be read back
- * beside the slug it was fetched for.
+ * Both live in `$.store`, never in module variables: a hot reload drops the
+ * environment, and a pane that redraws after one would otherwise render an
+ * empty queue over a transcript line saying otherwise. Each is keyed by the
+ * project slug, because the store is shared across every session on this
+ * machine — with a single key, switching project in one directory would
+ * redraw that project into another session's pane, under its own header.
  */
 const SELECTED_KEY = 'project'
 const ERROR_KEY = 'error'
-const cacheKey = (slug: string) => `pending-work:${slug}`
+const listKey = (slug: string) => `conversations:${slug}`
+const focusKey = (slug: string) => `focus:${slug}`
 
-/**
- * What the pane keeps per project — counts plus the rows it can actually
- * draw, never the whole answer. USH alone returns 140 open items in a
- * 483 KB payload; the store holds 4 MiB across every key, and a pane that
- * mapped all 140 would be hundreds of lines long inside a docked column.
- */
-const LIMITS = { untriaged: 8, items: 12 } as const
-
-type View = {
-  slug?: string
-  untriaged_count: number
-  untriaged: { conversation_id?: number; subject?: string }[]
-  open_count: number
-  items: ActionItem[]
-  audits_count: number
-  audits: Audit[]
-}
-
-const project = (work: PendingWork): View => ({
-  slug: work.project?.slug,
-  untriaged_count: work.untriaged_count ?? 0,
-  untriaged: (work.untriaged_conversations ?? [])
-    .slice(0, LIMITS.untriaged)
-    .map((c) => ({ conversation_id: c.conversation_id, subject: c.subject })),
-  open_count: work.open_action_items_count ?? 0,
-  items: (work.open_action_items ?? []).slice(0, LIMITS.items).map((i) => ({
-    ref: i.ref,
-    text: (i.text ?? '').split('. ')[0],
-    priority: i.priority,
-    is_blocked: i.is_blocked,
-  })),
-  audits_count: work.overdue_audits_count ?? 0,
-  audits: (work.overdue_audits ?? []).map((a) => ({
-    kind: a.kind,
-    label: a.label,
-    never_run: a.never_run,
-    last_run_at: a.last_run_at,
-  })),
-})
-
-type Cached = { view: View; at: string }
+type List = { slug?: string; conversations: Conversation[]; at: string }
+type Focus = { conversation: Conversation; items: ActionItem[]; at: string }
 type Failure = { message: string; requested: string | null; at: string }
 
 /** The first text block of an MCP result. */
@@ -110,53 +68,97 @@ const clock = (iso: string | undefined) => {
   return `${pad(at.getHours())}:${pad(at.getMinutes())}`
 }
 
+/** Calendar day, for a row that may be months old. */
+const day = (iso: string | undefined) => (iso ?? '').slice(0, 10)
+
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'throughline',
-      description: 'Show the Throughline pending-work queue in a pane',
-      argumentHint: '[project]',
+      description: 'Show the Throughline conversation queue in a pane',
+      argumentHint: '[project|conversation id]',
     })
 
     return next(e)
   })
 
   on('command.run', { command: 'throughline' }, async ($, e) => {
-    const requested = e.args.trim()
+    const arg = e.args.trim()
 
-    // No argument keeps the project chosen last; with neither, the server
-    // answers for the agent's own default project and names it back.
-    const selected = requested || ((await $.store.get(SELECTED_KEY)) as string | undefined)
+    // A bare number is a conversation to focus; anything else is a project to
+    // switch to; nothing at all goes back to the list of whatever is selected.
+    const wantsFocus = /^\d+$/.test(arg)
+    const stored = (await $.store.get(SELECTED_KEY)) as string | undefined
+    const selected = wantsFocus ? stored : arg || stored
 
-    let work: PendingWork | null = null
-    let failure: string | null = null
-
-    try {
-      const result = await $.mcp.call(SERVER, TOOL, selected ? { project: selected } : undefined)
+    const call = async (tool: string, args: Record<string, unknown>) => {
+      const result = await $.mcp.call(SERVER, tool, selected ? { ...args, project: selected } : args)
+      const text = textOf(result)
 
       if (result.isError) {
         // The server's own text names the accessible slugs when the one asked
         // for is not among them — worth far more than a generic failure.
-        throw new Error(textOf(result) ?? 'the server reported the call as failed')
+        throw new Error(text ?? 'the server reported the call as failed')
       }
-
-      const text = textOf(result)
 
       if (!text) {
         throw new Error('the server answered with no text block')
       }
 
-      work = JSON.parse(text) as PendingWork
+      // A result too large for the client comes back as prose, not JSON, and
+      // says so in its first word rather than through isError.
+      if (!text.trimStart().startsWith('{')) {
+        throw new Error(text.split('\n')[0] ?? 'the server answered with something that is not JSON')
+      }
 
-      const slug = work.project?.slug ?? selected
+      return JSON.parse(text) as Record<string, unknown>
+    }
 
-      await $.store.set(cacheKey(slug ?? ''), {
-        view: project(work),
-        at: new Date().toISOString(),
-      } satisfies Cached)
+    let headline: string
+    let failure: string | null = null
 
-      if (slug) {
-        await $.store.set(SELECTED_KEY, slug)
+    try {
+      if (wantsFocus) {
+        const id = Number(arg)
+        const answer = await call('get-action-items', { conversation_id: id })
+        const items = (answer.action_items ?? []) as ActionItem[]
+        const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
+
+        // The subject is not on the items answer; the list already has it.
+        const list = (await $.store.get(listKey(slug ?? ''))) as List | undefined
+        const known = list?.conversations.find((c) => c.id === id)
+
+        await $.store.set(focusKey(slug ?? ''), {
+          conversation: known ?? { id, subject: (items[0] as { subject?: string })?.subject },
+          items,
+          at: new Date().toISOString(),
+        } satisfies Focus)
+
+        if (slug) {
+          await $.store.set(SELECTED_KEY, slug)
+        }
+
+        headline = `Throughline · ${slug ?? '—'} · #${id} · ${items.length} items`
+      } else {
+        const answer = await call('list-conversations', { limit: CONVERSATION_LIMIT })
+        const conversations = (answer.conversations ?? []) as Conversation[]
+        const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
+
+        await $.store.set(listKey(slug ?? ''), {
+          slug,
+          conversations,
+          at: new Date().toISOString(),
+        } satisfies List)
+
+        // Leaving the focus behind is what makes a bare /throughline the way back.
+        await $.store.delete(focusKey(slug ?? ''))
+
+        if (slug) {
+          await $.store.set(SELECTED_KEY, slug)
+        }
+
+        const open = conversations.reduce((n, c) => n + (c.open_action_items_count ?? 0), 0)
+        headline = `Throughline · ${slug ?? '—'} · ${conversations.length} conversations · ${open} open`
       }
 
       await $.store.delete(ERROR_KEY)
@@ -164,18 +166,15 @@ export const register: Register = (on) => {
       failure = cause instanceof Error ? cause.message : String(cause)
       await $.store.set(ERROR_KEY, {
         message: failure,
-        requested: requested || null,
+        requested: arg || null,
         at: new Date().toISOString(),
       } satisfies Failure)
+      headline = `Throughline: ${failure}`
     }
 
     await $.ui.open({ id: PANE_ID, title: 'Throughline' })
 
-    const text = failure
-      ? `Throughline: ${failure}`
-      : `Throughline · ${work?.project?.slug ?? '—'} · ${work?.open_action_items_count ?? 0} open · ${work?.overdue_audits_count ?? 0} audits overdue`
-
-    return { text }
+    return { text: headline }
   })
 
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
@@ -184,7 +183,6 @@ export const register: Register = (on) => {
     }
 
     const { Box, Text } = await $.ui.resolve(e)
-    const columns = e.props.bodyColumns
     const failure = (await $.store.get(ERROR_KEY)) as Failure | undefined
 
     if (failure) {
@@ -202,68 +200,79 @@ export const register: Register = (on) => {
     }
 
     const selected = (await $.store.get(SELECTED_KEY)) as string | undefined
-    const cached = (await $.store.get(cacheKey(selected ?? ''))) as Cached | undefined
-    const view = cached?.view
-    const items = view?.items ?? []
-    const audits = view?.audits ?? []
-    const untriaged = view?.untriaged ?? []
-    const hidden = (view?.open_count ?? 0) - items.length
+    const focus = (await $.store.get(focusKey(selected ?? ''))) as Focus | undefined
+
+    if (focus) {
+      const open = focus.items.filter((i) => i.status === 'pending')
+      const rest = focus.items.length - open.length
+
+      return (
+        <Box flexDirection="column" padding={1} gap={1}>
+          <Box justifyContent="space-between">
+            <Text bold>#{String(focus.conversation.id ?? '?')}</Text>
+            <Text dimColor>{clock(focus.at)}</Text>
+          </Box>
+          <Text wrap="wrap">{focus.conversation.subject ?? '(no subject)'}</Text>
+
+          <Box flexDirection="column">
+            <Text bold>OPEN ({open.length})</Text>
+            {open.length === 0 && <Text dimColor>nothing open here</Text>}
+            {open.map((item) => (
+              <Box key={item.ref ?? item.text?.slice(0, 12)} flexDirection="column" marginTop={1}>
+                <Box gap={1}>
+                  <Text color="cyan">{item.ref ?? '—'}</Text>
+                  <Text
+                    dimColor={item.priority !== 'high'}
+                    color={item.priority === 'high' ? 'yellow' : undefined}
+                  >
+                    {item.priority ?? '—'}
+                  </Text>
+                  {item.is_blocked && <Text color="red">blocked</Text>}
+                </Box>
+                <Text wrap="wrap">{(item.text ?? '').split('. ')[0]}</Text>
+              </Box>
+            ))}
+          </Box>
+
+          {rest > 0 && <Text dimColor>{rest} already settled</Text>}
+          <Text dimColor>/throughline to go back</Text>
+        </Box>
+      )
+    }
+
+    const list = (await $.store.get(listKey(selected ?? ''))) as List | undefined
+    const conversations = list?.conversations ?? []
 
     return (
       <Box flexDirection="column" padding={1} gap={1}>
         <Box justifyContent="space-between">
-          <Text bold>{view?.slug ?? selected ?? '—'}</Text>
-          <Text dimColor>{clock(cached?.at)}</Text>
+          <Text bold>{list?.slug ?? selected ?? '—'}</Text>
+          <Text dimColor>{clock(list?.at)}</Text>
         </Box>
-
-        {untriaged.length > 0 && (
-          <Box flexDirection="column">
-            <Text bold color="yellow">UNTRIAGED ({view?.untriaged_count ?? 0})</Text>
-            {untriaged.map((c) => (
-              <Box key={`u${c.conversation_id}`} gap={1}>
-                <Text dimColor>#{String(c.conversation_id ?? '?')}</Text>
-                <Text wrap="truncate-end">{c.subject ?? '(no subject)'}</Text>
-              </Box>
-            ))}
-          </Box>
-        )}
 
         <Box flexDirection="column">
-          <Text bold>OPEN ACTIONS ({view?.open_count ?? 0})</Text>
-          {items.length === 0 && <Text dimColor>nothing open</Text>}
-          {items.map((item) => (
-            <Box key={item.ref ?? item.text?.slice(0, 12)} flexDirection="column" marginTop={1}>
-              <Box gap={1}>
-                <Text color="cyan">{item.ref ?? '—'}</Text>
+          {conversations.length === 0 && <Text dimColor>no conversations</Text>}
+          {conversations.map((c) => {
+            const open = c.open_action_items_count ?? 0
+            const untriaged = c.triage_status === 'pending'
+
+            return (
+              <Box key={String(c.id)} gap={1}>
+                <Text color="cyan">#{String(c.id ?? '?')}</Text>
                 <Text
-                  dimColor={item.priority !== 'high'}
-                  color={item.priority === 'high' ? 'yellow' : undefined}
+                  color={untriaged ? 'yellow' : open > 0 ? undefined : 'green'}
+                  dimColor={!untriaged && open === 0}
                 >
-                  {item.priority ?? '—'}
+                  {untriaged ? 'new' : open > 0 ? `${open} open` : 'clear'}
                 </Text>
-                {item.is_blocked && <Text color="red">blocked</Text>}
+                <Text dimColor>{day(c.last_message_at)}</Text>
+                <Text wrap="truncate-end">{c.subject ?? '(no subject)'}</Text>
               </Box>
-              <Text wrap="truncate-end">{item.text ?? ''}</Text>
-            </Box>
-          ))}
-          {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
+            )
+          })}
         </Box>
 
-        {audits.length > 0 && (
-          <Box flexDirection="column">
-            <Text bold color="red">AUDITS OVERDUE ({view?.audits_count ?? 0})</Text>
-            {audits.map((a) => (
-              <Box key={a.kind} gap={1}>
-                <Text>{a.label ?? a.kind}</Text>
-                <Text dimColor>
-                  {a.never_run ? 'never run' : `last ${(a.last_run_at ?? '').slice(0, 10)}`}
-                </Text>
-              </Box>
-            ))}
-          </Box>
-        )}
-
-        <Text dimColor>{columns} cols · /throughline [project] to switch</Text>
+        <Text dimColor>/throughline &lt;id&gt; to open · &lt;project&gt; to switch</Text>
       </Box>
     )
   })
