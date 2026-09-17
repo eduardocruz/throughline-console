@@ -13,6 +13,7 @@ type Conversation = {
   type?: string
   last_message_at?: string
   message_count?: number
+  tracked_customer_id?: number
   triage_status?: string
   open_action_items_count?: number
   summary?: string
@@ -70,12 +71,18 @@ const LANES = [
  */
 const SELECTED_KEY = 'project'
 const ERROR_KEY = 'error'
+const NOTE_KEY = 'note'
 const listKey = (slug: string) => `conversations:${slug}`
 const focusKey = (slug: string) => `focus:${slug}`
 
 type List = { slug?: string; conversations: Conversation[]; at: string }
 type Focus = { conversation: Conversation; items: ActionItem[]; partial?: boolean; at: string }
 type Failure = { message: string; requested: string | null; at: string }
+type Note = { text: string; at: string }
+
+/** The conversation's page, which is what /triage takes. */
+const pageUrl = (c: Conversation) =>
+  `https://eduardocruz.com/eduardocruz/customers/${c.tracked_customer_id ?? 1}/conversations/${c.id}`
 
 /** The first text block of an MCP result. */
 const textOf = (result: { content: unknown[] }): string | undefined =>
@@ -187,6 +194,8 @@ const showFocus = async ($: EngineInterface, selected: string | undefined, id: n
     }
 
     await $.store.delete(ERROR_KEY)
+    // The note belongs to the view that raised it, not to the next one.
+    await $.store.delete(NOTE_KEY)
 
     const lane = (name: string) => items.filter((i) => (i.stage ?? 'backlog') === name).length
 
@@ -220,6 +229,7 @@ const showList = async ($: EngineInterface, selected: string | undefined) => {
     }
 
     await $.store.delete(ERROR_KEY)
+    await $.store.delete(NOTE_KEY)
 
     const open = conversations.reduce((n, c) => n + (c.open_action_items_count ?? 0), 0)
 
@@ -288,6 +298,24 @@ export const register: Register = (on) => {
       void run.then(() => $.ui.invalidate('ui.render'))
     }
 
+    /**
+     * Work the pane cannot do itself — reading a thread and writing about it —
+     * is handed to this session as a prompt. It runs once the session is idle,
+     * so a press during a turn waits rather than being lost; a refusal comes
+     * back as `drop`, and the pane says so instead of looking broken.
+     */
+    const ask = (text: string, said: string) =>
+      press(
+        $.prompt.submit({ text }).then(async (answer) => {
+          await $.store.set(NOTE_KEY, {
+            text: answer.drop ? `not submitted: ${answer.drop}` : said,
+            at: new Date().toISOString(),
+          } satisfies Note)
+        }),
+      )
+
+    const note = (await $.store.get(NOTE_KEY)) as Note | undefined
+
     if (focus) {
       const items = focus.items
       const refWidth = items.reduce((n, i) => Math.max(n, (i.ref ?? '—').length + 1), 6)
@@ -349,8 +377,33 @@ export const register: Register = (on) => {
               autoFocus
               onPress={() => press(showList($, selected))}
             />
-            <Text dimColor>click, or Enter · /throughline</Text>
+            {focus.conversation.triage_status === 'pending' && (
+              <Button
+                key="triage"
+                label="triage"
+                onPress={() =>
+                  ask(
+                    `/triage ${pageUrl(focus.conversation)}`,
+                    'triage asked — it runs when the session is idle',
+                  )
+                }
+              />
+            )}
+            {!focus.conversation.summary && (
+              <Button
+                key="summarize"
+                label="summarize"
+                onPress={() =>
+                  ask(
+                    `Read Throughline conversation ${focus.conversation.id} (project ${selected ?? '—'}) at ${pageUrl(focus.conversation)} and write its summary: what was asked, where it stands, what is still open — for someone who has not read the thread. Store it with describe-customer-conversation. Judge the current title too: if it does not tell that reader what the thread is about, pass a better one; if it does, leave title out.`,
+                    'summary asked — it runs when the session is idle',
+                  )
+                }
+              />
+            )}
+            <Text dimColor>/throughline</Text>
           </Box>
+          {note && <Text dimColor wrap="wrap">{note.text}</Text>}
           {focus.partial && (
             <Text dimColor wrap="wrap">
               open items only — the full read exceeds this client's limit
