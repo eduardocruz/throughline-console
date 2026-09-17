@@ -19,6 +19,7 @@ type Conversation = {
 
 type ActionItem = {
   ref?: string
+  title?: string
   text?: string
   priority?: string
   owner?: string
@@ -26,6 +27,13 @@ type ActionItem = {
   stage?: string
   is_blocked?: boolean
   started_by?: string
+}
+
+/** The severities the board shows, shortened to one column's width. */
+const PRIORITY: Record<string, { label: string; color?: string }> = {
+  high: { label: 'HIGH', color: 'red' },
+  medium: { label: 'MED', color: 'yellow' },
+  low: { label: 'LOW' },
 }
 
 /**
@@ -141,16 +149,19 @@ const showFocus = async ($: EngineInterface, selected: string | undefined, id: n
     let answer: Record<string, unknown>
 
     try {
-      answer = await call($, selected, 'get-action-items', { conversation_id: id })
+      answer = await call($, selected, 'get-action-items', {
+        conversation_id: id,
+        brief: true,
+      })
     } catch (cause) {
-      // A goal's `text` is an essay — a handful of them pass the engine's cap on
-      // a tool result, and the whole read fails for a pane that only draws refs.
-      // The open work is the part worth seeing, so a second, narrower read asks
-      // for just that rather than showing nothing. The lasting fix is on the
-      // server: this tool has no way to ask for the fields a list actually uses.
+      // `brief` keeps this read small, so the fall back below is for the case
+      // it still does not fit — a conversation with very many goals, or a
+      // server that predates the flag. It shows the open work and says so,
+      // which is better than a red pane, but the counts are then partial.
       answer = await call($, selected, 'get-action-items', {
         conversation_id: id,
         status: 'pending',
+        brief: true,
       })
       partial = true
     }
@@ -277,6 +288,7 @@ export const register: Register = (on) => {
 
     if (focus) {
       const items = focus.items
+      const refWidth = items.reduce((n, i) => Math.max(n, (i.ref ?? '—').length + 1), 6)
 
       return (
         <Box flexDirection="column" padding={1} gap={1}>
@@ -298,19 +310,27 @@ export const register: Register = (on) => {
                   <Text dimColor>{inLane.length}</Text>
                   <Text dimColor wrap="truncate-end">· {lane.gloss}</Text>
                 </Box>
-                {inLane.length > 0 && (
-                  <Box flexWrap="wrap" gap={1}>
-                    {inLane.map((i) => (
-                      <Text
-                        key={i.ref ?? i.text?.slice(0, 12)}
-                        color={i.is_blocked ? 'red' : lane.color}
-                        dimColor={!i.is_blocked && lane.color === undefined}
-                      >
-                        {i.ref ?? '—'}{i.is_blocked ? '!' : ''}
-                      </Text>
-                    ))}
-                  </Box>
-                )}
+                {inLane.map((i) => {
+                  const severity = PRIORITY[i.priority ?? ''] ?? { label: '' }
+
+                  return (
+                    <Box key={i.ref ?? i.title?.slice(0, 16)} gap={1}>
+                      <Box width={refWidth} flexShrink={0}>
+                        <Text color={i.is_blocked ? 'red' : lane.color} dimColor={lane.color === undefined}>
+                          {i.ref ?? '—'}{i.is_blocked ? '!' : ''}
+                        </Text>
+                      </Box>
+                      <Box width={4} flexShrink={0}>
+                        <Text color={severity.color} dimColor={!severity.color}>{severity.label}</Text>
+                      </Box>
+                      <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                        <Text wrap="truncate-end" dimColor={lane.stage === 'done'}>
+                          {i.title ?? i.text?.split('\n')[0] ?? ''}
+                        </Text>
+                      </Box>
+                    </Box>
+                  )
+                })}
               </Box>
             )
           })}
