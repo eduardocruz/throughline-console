@@ -1,4 +1,4 @@
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 const PANE_ID = 'throughline'
 const SERVER = 'throughline'
@@ -64,7 +64,7 @@ const listKey = (slug: string) => `conversations:${slug}`
 const focusKey = (slug: string) => `focus:${slug}`
 
 type List = { slug?: string; conversations: Conversation[]; at: string }
-type Focus = { conversation: Conversation; items: ActionItem[]; at: string }
+type Focus = { conversation: Conversation; items: ActionItem[]; partial?: boolean; at: string }
 type Failure = { message: string; requested: string | null; at: string }
 
 /** The first text block of an MCP result. */
@@ -86,8 +86,135 @@ const clock = (iso: string | undefined) => {
   return `${pad(at.getHours())}:${pad(at.getMinutes())}`
 }
 
-/** Calendar day, for a row that may be months old. */
-const day = (iso: string | undefined) => (iso ?? '').slice(0, 10)
+/** Month-day: the year is the same for nearly every row and never aligns. */
+const day = (iso: string | undefined) => (iso ?? '').slice(5, 10)
+
+const call = async (
+  $: EngineInterface,
+  selected: string | undefined,
+  tool: string,
+  args: Record<string, unknown>,
+) => {
+  const result = await $.mcp.call(SERVER, tool, selected ? { ...args, project: selected } : args)
+  const text = textOf(result)
+
+  if (result.isError) {
+    // The server's own text names the accessible slugs when the one asked
+    // for is not among them — worth far more than a generic failure.
+    throw new Error(text ?? 'the server reported the call as failed')
+  }
+
+  if (!text) {
+    throw new Error('the server answered with no text block')
+  }
+
+  // A result too large for the client comes back as prose, not JSON, and
+  // says so in its first word rather than through isError.
+  if (!text.trimStart().startsWith('{')) {
+    throw new Error(text.split('\n')[0] ?? 'the server answered with something that is not JSON')
+  }
+
+  return JSON.parse(text) as Record<string, unknown>
+}
+
+const fail = async ($: EngineInterface, cause: unknown, requested: string | null) => {
+  const message = cause instanceof Error ? cause.message : String(cause)
+
+  await $.store.set(ERROR_KEY, {
+    message,
+    requested,
+    at: new Date().toISOString(),
+  } satisfies Failure)
+
+  return `Throughline: ${message}`
+}
+
+/**
+ * Each view owns its whole read — the call, the store writes and the failure —
+ * because a pressed row cannot be awaited: `onPress` returns void, so a
+ * rejection escaping here would be an unhandled one instead of the red pane.
+ * The typed command and the click run the same function, so they cannot drift.
+ */
+const showFocus = async ($: EngineInterface, selected: string | undefined, id: number) => {
+  try {
+    let partial = false
+    let answer: Record<string, unknown>
+
+    try {
+      answer = await call($, selected, 'get-action-items', { conversation_id: id })
+    } catch (cause) {
+      // A goal's `text` is an essay — a handful of them pass the engine's cap on
+      // a tool result, and the whole read fails for a pane that only draws refs.
+      // The open work is the part worth seeing, so a second, narrower read asks
+      // for just that rather than showing nothing. The lasting fix is on the
+      // server: this tool has no way to ask for the fields a list actually uses.
+      answer = await call($, selected, 'get-action-items', {
+        conversation_id: id,
+        status: 'pending',
+      })
+      partial = true
+    }
+
+    const items = (answer.action_items ?? []) as ActionItem[]
+    const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
+
+    // The subject is not on the items answer; the list already has it.
+    const list = (await $.store.get(listKey(slug ?? ''))) as List | undefined
+    const known = list?.conversations.find((c) => c.id === id)
+
+    await $.store.set(focusKey(slug ?? ''), {
+      conversation: known ?? { id, subject: (items[0] as { subject?: string })?.subject },
+      items,
+      partial,
+      at: new Date().toISOString(),
+    } satisfies Focus)
+
+    if (slug) {
+      await $.store.set(SELECTED_KEY, slug)
+    }
+
+    await $.store.delete(ERROR_KEY)
+
+    const lane = (name: string) => items.filter((i) => (i.stage ?? 'backlog') === name).length
+
+    return (
+      `Throughline · ${slug ?? '—'} · #${id} · ` +
+      `${lane('doing')} doing · ${lane('todo')} to do · ${lane('backlog')} backlog · ${lane('done')} done` +
+      (partial ? ' · open items only' : '')
+    )
+  } catch (cause) {
+    return await fail($, cause, String(id))
+  }
+}
+
+const showList = async ($: EngineInterface, selected: string | undefined) => {
+  try {
+    const answer = await call($, selected, 'list-conversations', { limit: CONVERSATION_LIMIT })
+    const conversations = (answer.conversations ?? []) as Conversation[]
+    const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
+
+    await $.store.set(listKey(slug ?? ''), {
+      slug,
+      conversations,
+      at: new Date().toISOString(),
+    } satisfies List)
+
+    // Leaving the focus behind is what makes a bare /throughline the way back.
+    await $.store.delete(focusKey(slug ?? ''))
+
+    if (slug) {
+      await $.store.set(SELECTED_KEY, slug)
+    }
+
+    await $.store.delete(ERROR_KEY)
+
+    const open = conversations.reduce((n, c) => n + (c.open_action_items_count ?? 0), 0)
+
+    return `Throughline · ${slug ?? '—'} · ${conversations.length} conversations · ${open} open`
+  } catch (cause) {
+    return await fail($, cause, selected ?? null)
+  }
+}
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
@@ -109,89 +236,9 @@ export const register: Register = (on) => {
     const stored = (await $.store.get(SELECTED_KEY)) as string | undefined
     const selected = wantsFocus ? stored : arg || stored
 
-    const call = async (tool: string, args: Record<string, unknown>) => {
-      const result = await $.mcp.call(SERVER, tool, selected ? { ...args, project: selected } : args)
-      const text = textOf(result)
-
-      if (result.isError) {
-        // The server's own text names the accessible slugs when the one asked
-        // for is not among them — worth far more than a generic failure.
-        throw new Error(text ?? 'the server reported the call as failed')
-      }
-
-      if (!text) {
-        throw new Error('the server answered with no text block')
-      }
-
-      // A result too large for the client comes back as prose, not JSON, and
-      // says so in its first word rather than through isError.
-      if (!text.trimStart().startsWith('{')) {
-        throw new Error(text.split('\n')[0] ?? 'the server answered with something that is not JSON')
-      }
-
-      return JSON.parse(text) as Record<string, unknown>
-    }
-
-    let headline: string
-    let failure: string | null = null
-
-    try {
-      if (wantsFocus) {
-        const id = Number(arg)
-        const answer = await call('get-action-items', { conversation_id: id })
-        const items = (answer.action_items ?? []) as ActionItem[]
-        const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
-
-        // The subject is not on the items answer; the list already has it.
-        const list = (await $.store.get(listKey(slug ?? ''))) as List | undefined
-        const known = list?.conversations.find((c) => c.id === id)
-
-        await $.store.set(focusKey(slug ?? ''), {
-          conversation: known ?? { id, subject: (items[0] as { subject?: string })?.subject },
-          items,
-          at: new Date().toISOString(),
-        } satisfies Focus)
-
-        if (slug) {
-          await $.store.set(SELECTED_KEY, slug)
-        }
-
-        const lane = (name: string) => items.filter((i) => (i.stage ?? 'backlog') === name).length
-        headline =
-          `Throughline · ${slug ?? '—'} · #${id} · ` +
-          `${lane('doing')} doing · ${lane('todo')} to do · ${lane('backlog')} backlog · ${lane('done')} done`
-      } else {
-        const answer = await call('list-conversations', { limit: CONVERSATION_LIMIT })
-        const conversations = (answer.conversations ?? []) as Conversation[]
-        const slug = (answer.project as { slug?: string } | undefined)?.slug ?? selected
-
-        await $.store.set(listKey(slug ?? ''), {
-          slug,
-          conversations,
-          at: new Date().toISOString(),
-        } satisfies List)
-
-        // Leaving the focus behind is what makes a bare /throughline the way back.
-        await $.store.delete(focusKey(slug ?? ''))
-
-        if (slug) {
-          await $.store.set(SELECTED_KEY, slug)
-        }
-
-        const open = conversations.reduce((n, c) => n + (c.open_action_items_count ?? 0), 0)
-        headline = `Throughline · ${slug ?? '—'} · ${conversations.length} conversations · ${open} open`
-      }
-
-      await $.store.delete(ERROR_KEY)
-    } catch (cause) {
-      failure = cause instanceof Error ? cause.message : String(cause)
-      await $.store.set(ERROR_KEY, {
-        message: failure,
-        requested: arg || null,
-        at: new Date().toISOString(),
-      } satisfies Failure)
-      headline = `Throughline: ${failure}`
-    }
+    const headline = wantsFocus
+      ? await showFocus($, selected, Number(arg))
+      : await showList($, selected)
 
     await $.ui.open({ id: PANE_ID, title: 'Throughline' })
 
@@ -203,7 +250,7 @@ export const register: Register = (on) => {
       return next(e)
     }
 
-    const { Box, Text } = await $.ui.resolve(e)
+    const { Box, Text, Button } = await $.ui.resolve(e)
     const failure = (await $.store.get(ERROR_KEY)) as Failure | undefined
 
     if (failure) {
@@ -222,6 +269,11 @@ export const register: Register = (on) => {
 
     const selected = (await $.store.get(SELECTED_KEY)) as string | undefined
     const focus = (await $.store.get(focusKey(selected ?? ''))) as Focus | undefined
+
+    /** A press has to ask for the redraw: a store write alone does not draw. */
+    const press = (run: Promise<unknown>) => {
+      void run.then(() => $.ui.invalidate('ui.render'))
+    }
 
     if (focus) {
       const items = focus.items
@@ -263,13 +315,39 @@ export const register: Register = (on) => {
             )
           })}
 
-          <Text dimColor>/throughline to go back</Text>
+          <Box gap={1}>
+            <Button
+              key="back"
+              label="← conversations"
+              autoFocus
+              onPress={() => press(showList($, selected))}
+            />
+            <Text dimColor>click, or Enter · /throughline</Text>
+          </Box>
+          {focus.partial && (
+            <Text dimColor wrap="wrap">
+              open items only — the full read exceeds this client's limit
+            </Text>
+          )}
         </Box>
       )
     }
 
     const list = (await $.store.get(listKey(selected ?? ''))) as List | undefined
     const conversations = list?.conversations ?? []
+
+    // Fixed column widths, measured off the rows actually drawn: the table only
+    // reads as one when every cell starts in the same column, and a row that
+    // must shrink has to shrink in the subject, never in the id or the date.
+    //
+    // The id is padded in its own label rather than boxed to a width, because
+    // how much chrome the surface draws around a Button is the surface's call:
+    // equal-length labels stay aligned either way, a fixed box would clip.
+    const digits = conversations.reduce((n, c) => Math.max(n, String(c.id ?? '?').length), 3)
+    const itemsWidth = conversations.reduce(
+      (n, c) => Math.max(n, String(c.open_action_items_count ?? 0).length),
+      1,
+    )
 
     return (
       <Box flexDirection="column" padding={1} gap={1}>
@@ -280,27 +358,41 @@ export const register: Register = (on) => {
 
         <Box flexDirection="column">
           {conversations.length === 0 && <Text dimColor>no conversations</Text>}
-          {conversations.map((c) => {
+          {conversations.map((c, index) => {
             const open = c.open_action_items_count ?? 0
-            const untriaged = c.triage_status === 'pending'
 
             return (
               <Box key={String(c.id)} gap={1}>
-                <Text color="cyan">#{String(c.id ?? '?')}</Text>
-                <Text
-                  color={untriaged ? 'yellow' : open > 0 ? undefined : 'green'}
-                  dimColor={!untriaged && open === 0}
-                >
-                  {untriaged ? 'new' : open > 0 ? `${open} open` : 'clear'}
-                </Text>
-                <Text dimColor>{day(c.last_message_at)}</Text>
-                <Text wrap="truncate-end">{c.subject ?? '(no subject)'}</Text>
+                <Box flexShrink={0}>
+                  <Button
+                    key={`open:${String(c.id)}`}
+                    label={`#${String(c.id ?? '?').padStart(digits)}`}
+                    hover={{ bold: true }}
+                    {...(index === 0 ? { autoFocus: true as const } : {})}
+                    onPress={() => press(showFocus($, selected, Number(c.id)))}
+                  />
+                </Box>
+                <Box width={1} flexShrink={0}>
+                  <Text color="yellow">{c.triage_status === 'pending' ? '*' : ' '}</Text>
+                </Box>
+                <Box width={itemsWidth} flexShrink={0} justifyContent="flex-end">
+                  <Text dimColor={open === 0}>{open > 0 ? String(open) : '-'}</Text>
+                </Box>
+                <Box width={5} flexShrink={0}>
+                  <Text dimColor>{day(c.last_message_at)}</Text>
+                </Box>
+                <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Text wrap="truncate-end">{c.subject ?? '(no subject)'}</Text>
+                </Box>
               </Box>
             )
           })}
         </Box>
 
-        <Text dimColor>/throughline &lt;id&gt; to open · &lt;project&gt; to switch</Text>
+        <Box flexDirection="column">
+          <Text dimColor>* untriaged · then open action items, - when none</Text>
+          <Text dimColor>click an id · /throughline &lt;project&gt; to switch</Text>
+        </Box>
       </Box>
     )
   })
