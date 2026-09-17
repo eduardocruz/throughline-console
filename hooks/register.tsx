@@ -304,6 +304,11 @@ export const register: Register = (on) => {
      * so a press during a turn waits rather than being lost; a refusal comes
      * back as `drop`, and the pane says so instead of looking broken.
      *
+     * The text is prose naming the skill, never "/triage ...": submit takes the
+     * prompt as it will REACH THE MODEL, past the point where the engine
+     * expands a slash command, so a command typed here arrives as plain words
+     * and nothing runs.
+     *
      * Triage is offered whatever the status, because re-triaging a conversation
      * that has moved on is ordinary work. It reads `re-triage` once the first
      * one has happened: the press APPENDS goals rather than replacing them, and
@@ -311,12 +316,22 @@ export const register: Register = (on) => {
      */
     const ask = (text: string, said: string) =>
       press(
-        $.prompt.submit({ text }).then(async (answer) => {
-          await $.store.set(NOTE_KEY, {
-            text: answer.drop ? `not submitted: ${answer.drop}` : said,
-            at: new Date().toISOString(),
-          } satisfies Note)
-        }),
+        // The note is written before the submit, not after: `prompt.submit`
+        // resolves only once the prompt has entered the session, so a press
+        // while a turn runs would otherwise draw nothing at all and read as a
+        // button that does not work.
+        $.store
+          .set(NOTE_KEY, { text: said, at: new Date().toISOString() } satisfies Note)
+          .then(() => $.ui.invalidate('ui.render'))
+          .then(() => $.prompt.submit({ text }))
+          .then(async (answer) => {
+            if (answer.drop) {
+              await $.store.set(NOTE_KEY, {
+                text: `not submitted: ${answer.drop}`,
+                at: new Date().toISOString(),
+              } satisfies Note)
+            }
+          }),
       )
 
     const note = (await $.store.get(NOTE_KEY)) as Note | undefined
@@ -387,7 +402,7 @@ export const register: Register = (on) => {
               label={focus.conversation.triage_status === 'pending' ? 'triage' : 're-triage'}
               onPress={() =>
                 ask(
-                  `/triage ${pageUrl(focus.conversation)}`,
+                  `Invoke the \`triage\` skill (the Skill tool, skill name "triage") on the Throughline conversation at ${pageUrl(focus.conversation)}.`,
                   focus.conversation.triage_status === 'pending'
                     ? 'triage asked — it runs when the session is idle'
                     : 're-triage asked — it APPENDS goals to the ones already here',
