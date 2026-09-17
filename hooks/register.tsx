@@ -15,6 +15,8 @@ type Conversation = {
   message_count?: number
   triage_status?: string
   open_action_items_count?: number
+  summary?: string
+  opening?: string
 }
 
 type ActionItem = {
@@ -297,6 +299,11 @@ export const register: Register = (on) => {
             <Text dimColor>{clock(focus.at)}</Text>
           </Box>
           <Text wrap="truncate-end">{focus.conversation.subject ?? '(no subject)'}</Text>
+          {(focus.conversation.summary ?? focus.conversation.opening) && (
+            <Text dimColor wrap="wrap">
+              {focus.conversation.summary ?? focus.conversation.opening}
+            </Text>
+          )}
 
           {LANES.map((lane) => {
             const inLane = items.filter((i) => (i.stage ?? 'backlog') === lane.stage)
