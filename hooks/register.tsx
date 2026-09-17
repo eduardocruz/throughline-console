@@ -303,6 +303,11 @@ export const register: Register = (on) => {
      * is handed to this session as a prompt. It runs once the session is idle,
      * so a press during a turn waits rather than being lost; a refusal comes
      * back as `drop`, and the pane says so instead of looking broken.
+     *
+     * Triage is offered whatever the status, because re-triaging a conversation
+     * that has moved on is ordinary work. It reads `re-triage` once the first
+     * one has happened: the press APPENDS goals rather than replacing them, and
+     * that is worth knowing before pressing, not after.
      */
     const ask = (text: string, said: string) =>
       press(
@@ -377,18 +382,18 @@ export const register: Register = (on) => {
               autoFocus
               onPress={() => press(showList($, selected))}
             />
-            {focus.conversation.triage_status === 'pending' && (
-              <Button
-                key="triage"
-                label="triage"
-                onPress={() =>
-                  ask(
-                    `/triage ${pageUrl(focus.conversation)}`,
-                    'triage asked — it runs when the session is idle',
-                  )
-                }
-              />
-            )}
+            <Button
+              key="triage"
+              label={focus.conversation.triage_status === 'pending' ? 'triage' : 're-triage'}
+              onPress={() =>
+                ask(
+                  `/triage ${pageUrl(focus.conversation)}`,
+                  focus.conversation.triage_status === 'pending'
+                    ? 'triage asked — it runs when the session is idle'
+                    : 're-triage asked — it APPENDS goals to the ones already here',
+                )
+              }
+            />
             {!focus.conversation.summary && (
               <Button
                 key="summarize"
