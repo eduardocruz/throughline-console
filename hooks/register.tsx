@@ -415,7 +415,7 @@ export const register: Register = (on) => {
                 label="summarize"
                 onPress={() =>
                   ask(
-                    `Read Throughline conversation ${focus.conversation.id} (project ${selected ?? '—'}) at ${pageUrl(focus.conversation)} and write its summary: what was asked, where it stands, what is still open — for someone who has not read the thread. Store it with describe-customer-conversation. Judge the current title too: if it does not tell that reader what the thread is about, pass a better one; if it does, leave title out.`,
+                    `Read Throughline conversation ${focus.conversation.id} (project ${selected ?? '—'}) at ${pageUrl(focus.conversation)} and write its summary: what was asked, where it stands, what is still open — for someone who has not read the thread. Store it with describe-conversation. Judge the current title too: if it does not tell that reader what the thread is about, pass a better one; if it does, leave title out.`,
                     'summary asked — it runs when the session is idle',
                   )
                 }
