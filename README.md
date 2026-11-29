@@ -53,6 +53,25 @@ Requirements: a Claude Code build that supports mods, and the Throughline MCP se
 
 For editor type-checking, `tsconfig.json` includes `.claude/types`, which the engine writes into the plugin folder once it has loaded the mod. After one load, `tsc -p .` works.
 
+## Install from the marketplace
+
+The repository is also a one-plugin marketplace, so you can install it without cloning. Type this at a Claude Code prompt, in the terminal or in the desktop app's Code tab:
+
+```
+/plugin install throughline-console --marketplace eduardocruz/throughline-console
+```
+
+Answer `y` to add the marketplace, then pick a scope. After a later update, run `/reload-plugins`.
+
+## Claude Code desktop app
+
+The mod runs in the Code tab of the desktop app (mods work there from Claude Code v2.1.286; check with `/status`). It draws the same pane, with these differences:
+
+- The pane can be minimized to a small widget. There the mod draws a glance instead of the list: the project, how many conversations are untriaged and how many items are open, plus the first two untriaged subjects. Expand the pane for the full view.
+- The focus view ends with an "open in Throughline" link to the conversation's page.
+- It does not load in WSL sessions, or in SSH sessions unless the mod is installed on the remote machine.
+- The Throughline MCP server must be connected to the session under the name `throughline`, as in the terminal.
+
 ## Use
 
 | Command | Result |
@@ -88,5 +107,7 @@ The mod keeps the selected project, each project's last list and focus, the last
 .claude-plugin/plugin.json   manifest (name, version, description)
 hooks/hooks.json             points at the module
 hooks/register.tsx           the whole mod: command, MCP reads, pane
+tests/pane.test.tsx          pane tests (`claude plugin test .`)
+.claude-plugin/marketplace.json   makes the repo installable with /plugin install
 tsconfig.json                type-check config
 ```

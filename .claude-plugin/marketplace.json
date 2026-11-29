@@ -1,0 +1,5 @@
+{
+  "name": "throughline-console",
+  "owner": { "name": "Eduardo Cruz" },
+  "plugins": [{ "name": "throughline-console", "source": "./" }]
+}
