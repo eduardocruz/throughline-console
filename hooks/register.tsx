@@ -273,7 +273,7 @@ export const register: Register = (on) => {
       return next(e)
     }
 
-    const { Box, Text, Button } = await $.ui.resolve(e)
+    const { Box, Text, Button, Link } = await $.ui.resolve(e)
     const failure = (await $.store.get(ERROR_KEY)) as Failure | undefined
 
     if (failure) {
@@ -335,6 +335,55 @@ export const register: Register = (on) => {
       )
 
     const note = (await $.store.get(NOTE_KEY)) as Note | undefined
+
+    /**
+     * The desktop app can minimize a pane to a small widget, where clicks may
+     * not land. It draws a glance instead of the full view: what is waiting,
+     * in a few lines, nothing the person has to press. The hook runs again when
+     * the seat changes, so expanding the pane brings the full view back.
+     */
+    if (e.props.placement === 'widget') {
+      const widgetList = (await $.store.get(listKey(selected ?? ''))) as List | undefined
+
+      if (focus) {
+        const count = (stage: string) =>
+          focus.items.filter((i) => (i.stage ?? 'backlog') === stage).length
+
+        return (
+          <Box flexDirection="column" padding={1}>
+            <Text bold wrap="truncate-end">
+              #{String(focus.conversation.id ?? '?')} {focus.conversation.subject ?? ''}
+            </Text>
+            <Text wrap="truncate-end">
+              <Text color="green">{count('doing')} doing</Text> · {count('todo')} to do ·{' '}
+              <Text dimColor>{count('backlog')} backlog</Text>
+            </Text>
+          </Box>
+        )
+      }
+
+      const all = widgetList?.conversations ?? []
+      const untriaged = all.filter((c) => c.triage_status === 'pending')
+      const openItems = all.reduce((n, c) => n + (c.open_action_items_count ?? 0), 0)
+
+      return (
+        <Box flexDirection="column" padding={1}>
+          <Text bold wrap="truncate-end">
+            {widgetList?.slug ?? selected ?? 'Throughline'}
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={untriaged.length > 0 ? 'yellow' : undefined}>{untriaged.length} untriaged</Text>
+            {' · '}
+            {openItems} open
+          </Text>
+          {untriaged.slice(0, 2).map((c) => (
+            <Text key={String(c.id)} dimColor wrap="truncate-end">
+              #{String(c.id ?? '?')} {c.subject ?? '(no subject)'}
+            </Text>
+          ))}
+        </Box>
+      )
+    }
 
     if (focus) {
       const items = focus.items
@@ -423,6 +472,7 @@ export const register: Register = (on) => {
             )}
             <Text dimColor>/throughline</Text>
           </Box>
+          <Link href={pageUrl(focus.conversation)} label="open in Throughline" />
           {note && <Text dimColor wrap="wrap">{note.text}</Text>}
           {focus.partial && (
             <Text dimColor wrap="wrap">
